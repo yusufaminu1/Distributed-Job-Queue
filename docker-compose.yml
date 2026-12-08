@@ -1,0 +1,54 @@
+# docker compose up --build
+#   -> Postgres, one API node (dashboard at http://localhost:8080), 8 worker containers.
+# Change the worker count with: docker compose up --build --scale worker=N
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: jobqueue
+      POSTGRES_USER: jobqueue
+      POSTGRES_PASSWORD: jobqueue
+    command: ["postgres", "-c", "max_connections=300", "-c", "shared_buffers=256MB"]
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jobqueue -d jobqueue"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Accepts jobs and serves the dashboard/API. Runs no workers.
+  api:
+    build: .
+    image: jobqueue:local
+    environment:
+      DATABASE_URL: jdbc:postgresql://postgres:5432/jobqueue
+      JOBQUEUE_WORKER_ENABLED: "false"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Stateless workers: scale horizontally. Each gets a unique id from its container hostname.
+  worker:
+    image: jobqueue:local
+    environment:
+      DATABASE_URL: jdbc:postgresql://postgres:5432/jobqueue
+      DATABASE_POOL_SIZE: "20"
+      JOBQUEUE_WORKER_ENABLED: "true"
+      JOBQUEUE_WORKER_CONCURRENCY: "16"
+    deploy:
+      replicas: 8
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_started
+    restart: on-failure
+    stop_grace_period: 40s
+
+volumes:
+  pgdata:

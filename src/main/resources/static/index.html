@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Job Queue</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --text: #1b1f24; --muted: #667085; --line: #e4e7ec;
+    --pending: #6172f3; --running: #f79009; --succeeded: #12b76a; --dead: #f04438; --cancelled: #98a2b3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f1115; --panel: #171a21; --text: #e6e8eb; --muted: #98a2b3; --line: #2a2f3a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 18px 28px; border-bottom: 1px solid var(--line); display: flex; align-items: baseline; gap: 16px; }
+  header h1 { font-size: 18px; margin: 0; }
+  header .sub { color: var(--muted); }
+  main { padding: 20px 28px; display: grid; gap: 20px; max-width: 1300px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .tile .label { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 6px; }
+  .tile .value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  section h2 { font-size: 14px; margin: 0 0 10px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  @media (max-width: 900px) { .row { grid-template-columns: 1fr; } }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  td.err { white-space: normal; color: var(--muted); max-width: 380px; overflow-wrap: anywhere; }
+  .badge { font-size: 11px; padding: 2px 7px; border-radius: 10px; color: #fff; }
+  form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+  label { display: grid; gap: 3px; font-size: 12px; color: var(--muted); }
+  input { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); width: 120px; }
+  button { font: inherit; padding: 7px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--text); color: var(--bg); cursor: pointer; }
+  button.ghost { background: transparent; color: var(--text); padding: 3px 8px; font-size: 12px; }
+  .bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--line); }
+  .bar div { transition: width .4s; }
+  .muted { color: var(--muted); }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Job Queue</h1>
+  <span class="sub" id="updated">connecting…</span>
+</header>
+<main>
+  <div class="tiles" id="tiles"></div>
+  <div class="bar" id="bar"></div>
+
+  <section>
+    <h2>Enqueue simulated jobs</h2>
+    <form id="enqueue">
+      <label>Jobs <input name="count" type="number" value="1000" min="1" max="100000"></label>
+      <label>Failure rate (0–1) <input name="failureRate" type="number" value="0.2" min="0" max="1" step="0.05"></label>
+      <label>Work (ms) <input name="durationMs" type="number" value="20" min="0"></label>
+      <label>Max attempts <input name="maxAttempts" type="number" value="5" min="1" max="100"></label>
+      <label>Permanent failures (0–1) <input name="permanentRate" type="number" value="0.01" min="0" max="1" step="0.01"></label>
+      <button type="submit">Enqueue</button>
+      <span class="muted" id="enqueue-status"></span>
+    </form>
+  </section>
+
+  <div class="row">
+    <section>
+      <h2>Workers</h2>
+      <table><thead><tr><th>Worker</th><th>Running</th><th>Concurrency</th><th>Last heartbeat</th></tr></thead>
+        <tbody id="workers"></tbody></table>
+    </section>
+    <section>
+      <h2>Queues</h2>
+      <table><thead><tr><th>Queue</th><th>Status</th><th>Jobs</th></tr></thead>
+        <tbody id="queues"></tbody></table>
+    </section>
+  </div>
+
+  <section>
+    <h2>Dead-letter queue <button class="ghost" id="replay-all">Replay all</button></h2>
+    <table><thead><tr><th>Job</th><th>Type</th><th>Attempts</th><th>Last error</th><th>Died</th><th></th></tr></thead>
+      <tbody id="dlq"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Recent jobs</h2>
+    <table><thead><tr><th>Job</th><th>Type</th><th>Queue</th><th>Status</th><th>Attempts</th><th>Worker</th><th>Last error</th></tr></thead>
+      <tbody id="recent"></tbody></table>
+  </section>
+</main>
+
+<script>
+const STATUSES = ["PENDING", "RUNNING", "SUCCEEDED", "DEAD", "CANCELLED"];
+const color = s => `var(--${s.toLowerCase()})`;
+const fmt = n => n == null ? "–" : Number(n).toLocaleString();
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const ago = t => t ? `${Math.max(0, Math.round((Date.now() - Date.parse(t)) / 1000))}s ago` : "–";
+const badge = s => `<span class="badge" style="background:${color(s)}">${s}</span>`;
+const $ = id => document.getElementById(id);
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  return r.json();
+}
+
+async function refresh() {
+  try {
+    const [stats, dlq, recent] = await Promise.all([
+      api("/api/stats"), api("/api/dead-letter?limit=10"), api("/api/jobs?limit=15")]);
+    const total = STATUSES.reduce((a, s) => a + (stats.byStatus[s] || 0), 0);
+
+    $("tiles").innerHTML = STATUSES.map(s => `
+      <div class="tile"><div class="label"><span class="dot" style="background:${color(s)}"></span>${s.toLowerCase()}</div>
+      <div class="value">${fmt(stats.byStatus[s])}</div></div>`).join("") + `
+      <div class="tile"><div class="label">throughput (last 60s)</div><div class="value">${fmt(Math.round(stats.throughputPerSecond))}/s</div></div>
+      <div class="tile"><div class="label">failed attempts (60s)</div><div class="value">${fmt(stats.failedAttemptsLastMinute)}</div></div>
+      <div class="tile"><div class="label">oldest runnable job</div><div class="value">${stats.oldestPendingAgeSeconds == null ? "–" : stats.oldestPendingAgeSeconds.toFixed(1) + "s"}</div></div>`;
+
+    $("bar").innerHTML = total ? STATUSES.map(s =>
+      `<div title="${s}" style="width:${100 * (stats.byStatus[s] || 0) / total}%;background:${color(s)}"></div>`).join("") : "";
+
+    $("workers").innerHTML = stats.workers.length ? stats.workers.map(w => `
+      <tr><td>${esc(w.id)}</td><td>${w.runningJobs}</td><td>${w.concurrency}</td><td>${ago(w.lastHeartbeat)}</td></tr>`).join("")
+      : `<tr><td colspan="4" class="muted">No workers running</td></tr>`;
+
+    $("queues").innerHTML = stats.queues.map(q => `
+      <tr><td>${esc(q.queue)}</td><td>${badge(q.status)}</td><td>${fmt(q.count)}</td></tr>`).join("")
+      || `<tr><td colspan="3" class="muted">No jobs yet</td></tr>`;
+
+    $("dlq").innerHTML = dlq.length ? dlq.map(j => `
+      <tr><td><a href="/api/jobs/${j.id}">#${j.id}</a></td><td>${esc(j.type)}</td><td>${j.attempts}/${j.maxAttempts}</td>
+      <td class="err">${esc(j.lastError)}</td><td>${ago(j.finishedAt)}</td>
+      <td><button class="ghost" data-replay="${j.id}">Replay</button></td></tr>`).join("")
+      : `<tr><td colspan="6" class="muted">Empty</td></tr>`;
+
+    $("recent").innerHTML = recent.map(j => `
+      <tr><td><a href="/api/jobs/${j.id}">#${j.id}</a></td><td>${esc(j.type)}</td><td>${esc(j.queue)}</td><td>${badge(j.status)}</td>
+      <td>${j.attempts}/${j.maxAttempts}</td><td>${esc(j.lockedBy) || '<span class="muted">–</span>'}</td>
+      <td class="err">${esc(j.lastError)}</td></tr>`).join("")
+      || `<tr><td colspan="7" class="muted">No jobs yet</td></tr>`;
+
+    $("updated").textContent = `updated ${new Date().toLocaleTimeString()}`;
+  } catch (e) {
+    $("updated").textContent = `error: ${e.message}`;
+  }
+}
+
+$("enqueue").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = Object.fromEntries(new FormData(e.target));
+  const count = +f.count, status = $("enqueue-status");
+  let sent = 0;
+  status.textContent = "enqueueing…";
+  try {
+    while (sent < count) {
+      const n = Math.min(1000, count - sent);
+      const jobs = Array.from({length: n}, () => ({
+        type: "simulated", maxAttempts: +f.maxAttempts,
+        payload: {durationMs: +f.durationMs, failureRate: +f.failureRate, permanent: Math.random() < +f.permanentRate}
+      }));
+      await api("/api/jobs/batch", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({jobs})});
+      sent += n;
+      status.textContent = `enqueued ${fmt(sent)} / ${fmt(count)}`;
+    }
+  } catch (err) {
+    status.textContent = `failed: ${err.message}`;
+  }
+  refresh();
+});
+
+document.addEventListener("click", async e => {
+  const id = e.target.dataset?.replay;
+  if (id) { await api(`/api/dead-letter/${id}/replay`, {method: "POST"}); refresh(); }
+  if (e.target.id === "replay-all") { await api("/api/dead-letter/replay", {method: "POST"}); refresh(); }
+});
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
